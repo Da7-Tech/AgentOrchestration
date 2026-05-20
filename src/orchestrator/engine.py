@@ -3,9 +3,10 @@
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List
 
 from src.agent import AgentRegistry, AgentStatus
+from src.agent.registry import AgentResolution
 from src.orchestrator.scheduler import TaskScheduler
 
 logger = logging.getLogger(__name__)
@@ -51,14 +52,16 @@ class OrchestrationEngine:
             await hook(task)
 
         try:
-            agent = self.registry.get(agent_id)
-            if not agent:
-                raise ValueError(f"Agent {agent_id} not found")
+            resolution = self.registry.resolve_for_attempt(agent_id)
 
             self.registry.update_status(agent_id, AgentStatus.RUNNING)
             result = await asyncio.wait_for(
-                self._run_agent_task(agent, task),
+                self._run_agent_task(resolution, task),
                 timeout=self.agent_timeout,
+            )
+            self.registry.validate_attempt_resolution(
+                resolution,
+                expected_statuses={AgentStatus.RUNNING},
             )
             self.registry.update_status(agent_id, AgentStatus.PAUSED)
 
@@ -72,7 +75,7 @@ class OrchestrationEngine:
             for hook in self._hooks["on_error"]:
                 await hook(task, e)
 
-    async def _run_agent_task(self, agent: Dict, task: Dict) -> Any:
+    async def _run_agent_task(self, agent: AgentResolution, task: Dict) -> Any:
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(
             self.executor,
@@ -81,8 +84,11 @@ class OrchestrationEngine:
             task,
         )
 
-    def _execute_in_thread(self, agent: Dict, task: Dict) -> Any:
-        return {"status": "completed", "output": f"Task {task['id']} processed by {agent['name']}"}
+    def _execute_in_thread(self, agent: AgentResolution, task: Dict) -> Any:
+        return {
+            "status": "completed",
+            "output": f"Task {task['id']} processed by {agent.name}",
+        }
 
 # 2019-04-24T14:55:39 update
 

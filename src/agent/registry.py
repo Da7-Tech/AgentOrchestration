@@ -1,10 +1,11 @@
 """Agent Registry — Manages agent lifecycle and metadata."""
 
-import json
+import copy
 import time
 import uuid
+from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 
 class AgentStatus(Enum):
@@ -16,24 +17,67 @@ class AgentStatus(Enum):
     TERMINATED = "terminated"
 
 
+class RegistryResolutionError(RuntimeError):
+    """Raised when a pinned registry resolution is no longer safe to use."""
+
+
+@dataclass(frozen=True)
+class AgentResolution:
+    agent_id: str
+    name: str
+    agent_type: str
+    status: str
+    config: Dict[str, Any]
+    handler_generation: int
+    resolved_at: float
+
+    def to_agent_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.agent_id,
+            "name": self.name,
+            "type": self.agent_type,
+            "status": self.status,
+            "config": copy.deepcopy(self.config),
+            "handler_generation": self.handler_generation,
+        }
+
+
 class AgentRegistry:
+    TERMINAL_STATUSES = {
+        AgentStatus.STOPPED.value,
+        AgentStatus.FAILED.value,
+        AgentStatus.TERMINATED.value,
+    }
+
     def __init__(self, storage_backend: str = "memory"):
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self._registry_generation = 0
+        self._handler_generation = 0
+        self._resolution_audit: List[Dict[str, Any]] = []
 
-    def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
+    def register(
+        self,
+        name: str,
+        agent_type: str,
+        config: Optional[Dict] = None,
+    ) -> str:
         agent_id = str(uuid.uuid4())
         timestamp = time.time()
+        self._registry_generation += 1
+        self._handler_generation += 1
         self._agents[agent_id] = {
             "id": agent_id,
             "name": name,
             "type": agent_type,
             "status": AgentStatus.PENDING.value,
-            "config": config or {},
+            "config": copy.deepcopy(config or {}),
             "created_at": timestamp,
             "updated_at": timestamp,
             "version": "1.0.0",
+            "registry_generation": self._registry_generation,
+            "handler_generation": self._handler_generation,
             "metrics": {"tasks_completed": 0, "errors": 0, "uptime": 0},
         }
         group = agent_type.split(".")[0]
@@ -43,27 +87,69 @@ class AgentRegistry:
         return agent_id
 
     def get(self, agent_id: str) -> Optional[Dict[str, Any]]:
-        return self._agents.get(agent_id)
+        agent = self._agents.get(agent_id)
+        return copy.deepcopy(agent) if agent else None
 
-    def list(self, status: Optional[AgentStatus] = None, group: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list(
+        self,
+        status: Optional[AgentStatus] = None,
+        group: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         agents = self._agents.values()
         if status:
             agents = [a for a in agents if a["status"] == status.value]
         if group:
             agent_ids = self._index.get(group, [])
             agents = [a for a in agents if a["id"] in agent_ids]
-        return list(agents)
+        return [copy.deepcopy(agent) for agent in agents]
 
     def update_status(self, agent_id: str, status: AgentStatus) -> bool:
         if agent_id not in self._agents:
             return False
-        self._agents[agent_id]["status"] = status.value
-        self._agents[agent_id]["updated_at"] = time.time()
+        self._registry_generation += 1
+        agent = self._agents[agent_id]
+        agent["status"] = status.value
+        agent["updated_at"] = time.time()
+        agent["registry_generation"] = self._registry_generation
+        return True
+
+    def update_handler(
+        self,
+        agent_id: str,
+        agent_type: Optional[str] = None,
+        config: Optional[Dict] = None,
+    ) -> bool:
+        if agent_id not in self._agents:
+            return False
+
+        agent = self._agents[agent_id]
+        old_group = agent["type"].split(".")[0]
+        new_type = agent_type or agent["type"]
+        new_group = new_type.split(".")[0]
+
+        if new_group != old_group:
+            if old_group in self._index:
+                self._index[old_group] = [
+                    item for item in self._index[old_group] if item != agent_id
+                ]
+            if agent_id not in self._index.setdefault(new_group, []):
+                self._index[new_group].append(agent_id)
+
+        self._registry_generation += 1
+        self._handler_generation += 1
+        agent["type"] = new_type
+        if config is not None:
+            agent["config"] = copy.deepcopy(config)
+        agent["updated_at"] = time.time()
+        agent["registry_generation"] = self._registry_generation
+        agent["handler_generation"] = self._handler_generation
         return True
 
     def delete(self, agent_id: str) -> bool:
         if agent_id not in self._agents:
             return False
+        self._registry_generation += 1
+        self._handler_generation += 1
         agent = self._agents.pop(agent_id)
         group = agent["type"].split(".")[0]
         if group in self._index and agent_id in self._index[group]:
@@ -72,6 +158,139 @@ class AgentRegistry:
 
     def count(self) -> int:
         return len(self._agents)
+
+    def resolve_for_attempt(self, agent_id: str) -> AgentResolution:
+        agent = self._agents.get(agent_id)
+        if not agent:
+            self._record_resolution_decision(
+                agent_id,
+                "reject",
+                "missing_agent",
+            )
+            raise RegistryResolutionError(
+                "agent resolution rejected: missing_agent"
+            )
+        if agent["status"] in self.TERMINAL_STATUSES:
+            self._record_resolution_decision(
+                agent_id,
+                "reject",
+                "terminal_status",
+                current_status=agent["status"],
+            )
+            raise RegistryResolutionError(
+                "agent resolution rejected: terminal_status"
+            )
+
+        resolution = AgentResolution(
+            agent_id=agent["id"],
+            name=agent["name"],
+            agent_type=agent["type"],
+            status=agent["status"],
+            config=copy.deepcopy(agent["config"]),
+            handler_generation=agent["handler_generation"],
+            resolved_at=time.time(),
+        )
+        self._record_resolution_decision(
+            agent_id,
+            "accept",
+            "resolved",
+            handler_generation=resolution.handler_generation,
+        )
+        return resolution
+
+    def validate_attempt_resolution(
+        self,
+        resolution: AgentResolution,
+        expected_statuses: Optional[Set[AgentStatus]] = None,
+    ) -> None:
+        agent = self._agents.get(resolution.agent_id)
+        if not agent:
+            self._record_resolution_decision(
+                resolution.agent_id,
+                "reject",
+                "agent_removed",
+                handler_generation=resolution.handler_generation,
+            )
+            raise RegistryResolutionError(
+                "agent resolution stale: agent_removed"
+            )
+
+        if agent["status"] in self.TERMINAL_STATUSES:
+            self._record_resolution_decision(
+                resolution.agent_id,
+                "reject",
+                "terminal_status",
+                current_status=agent["status"],
+                handler_generation=resolution.handler_generation,
+            )
+            raise RegistryResolutionError(
+                "agent resolution stale: terminal_status"
+            )
+
+        expected_values = {
+            status.value for status in expected_statuses or set()
+        }
+        if expected_values and agent["status"] not in expected_values:
+            self._record_resolution_decision(
+                resolution.agent_id,
+                "reject",
+                "unexpected_status",
+                current_status=agent["status"],
+                handler_generation=resolution.handler_generation,
+            )
+            raise RegistryResolutionError(
+                "agent resolution stale: unexpected_status"
+            )
+
+        if agent["handler_generation"] != resolution.handler_generation:
+            self._record_resolution_decision(
+                resolution.agent_id,
+                "reject",
+                "handler_generation_changed",
+                handler_generation=resolution.handler_generation,
+                current_generation=agent["handler_generation"],
+            )
+            raise RegistryResolutionError(
+                "agent resolution stale: handler_generation_changed"
+            )
+
+        if agent["type"] != resolution.agent_type:
+            self._record_resolution_decision(
+                resolution.agent_id,
+                "reject",
+                "handler_type_changed",
+                handler_generation=resolution.handler_generation,
+                current_generation=agent["handler_generation"],
+            )
+            raise RegistryResolutionError(
+                "agent resolution stale: handler_type_changed"
+            )
+
+    def resolution_audit_events(self) -> List[Dict[str, Any]]:
+        return copy.deepcopy(self._resolution_audit)
+
+    def _record_resolution_decision(
+        self,
+        agent_id: str,
+        decision: str,
+        reason: str,
+        handler_generation: Optional[int] = None,
+        current_generation: Optional[int] = None,
+        current_status: Optional[str] = None,
+    ) -> None:
+        event = {
+            "agent_id": agent_id,
+            "decision": decision,
+            "reason": reason,
+            "timestamp": time.time(),
+        }
+        if handler_generation is not None:
+            event["handler_generation"] = handler_generation
+        if current_generation is not None:
+            event["current_generation"] = current_generation
+        if current_status is not None:
+            event["current_status"] = current_status
+        self._resolution_audit.append(event)
 
 # 2019-01-29T11:24:49 update
 
