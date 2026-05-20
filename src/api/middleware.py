@@ -11,12 +11,48 @@ logger = logging.getLogger(__name__)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
-            token = request.headers.get("Authorization", "")
-            if not token.startswith("Bearer "):
-                return Response(status_code=401, content="Unauthorized")
-        return await call_next(request)
+    def _is_protected(self, request: Request) -> bool:
+        return (
+            request.url.path.startswith("/api/v2")
+            and request.url.path != "/api/v2/auth/token"
+        )
+
+    def _is_cors_preflight(self, request: Request) -> bool:
+        return (
+            request.method == "OPTIONS"
+            and "origin" in request.headers
+            and "access-control-request-method" in request.headers
+        )
+
+    async def dispatch(
+        self, request: Request, call_next: Callable
+    ) -> Response:
+        decision = "public"
+        request.state.auth_decision = decision
+
+        try:
+            if self._is_protected(request):
+                if self._is_cors_preflight(request):
+                    decision = "cors_preflight"
+                else:
+                    token = request.headers.get("Authorization", "")
+                    if not token.startswith("Bearer "):
+                        decision = "missing_bearer"
+                        response = Response(
+                            status_code=401,
+                            content="Unauthorized",
+                        )
+                        response.headers["X-Auth-Decision"] = decision
+                        return response
+                    decision = "authorized"
+
+            request.state.auth_decision = decision
+            response = await call_next(request)
+            response.headers["X-Auth-Decision"] = decision
+            return response
+        finally:
+            if hasattr(request.state, "auth_decision"):
+                delattr(request.state, "auth_decision")
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -26,14 +62,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.window = window
         self._requests = {}
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self, request: Request, call_next: Callable
+    ) -> Response:
         client_ip = request.client.host if request.client else "unknown"
         now = time.time()
 
         if client_ip not in self._requests:
             self._requests[client_ip] = []
 
-        self._requests[client_ip] = [t for t in self._requests[client_ip] if now - t < self.window]
+        self._requests[client_ip] = [
+            t for t in self._requests[client_ip]
+            if now - t < self.window
+        ]
 
         if len(self._requests[client_ip]) >= self.max_requests:
             return Response(status_code=429, content="Too many requests")
@@ -43,11 +84,16 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 class LoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self, request: Request, call_next: Callable
+    ) -> Response:
         start = time.time()
         response = await call_next(request)
         duration = time.time() - start
-        logger.info(f"{request.method} {request.url.path} {response.status_code} {duration:.3f}s")
+        logger.info(
+            f"{request.method} {request.url.path} "
+            f"{response.status_code} {duration:.3f}s"
+        )
         return response
 
 # 2019-03-01T18:35:19 update
