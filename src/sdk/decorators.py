@@ -2,11 +2,22 @@
 
 import functools
 import asyncio
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Optional
+
+
+def _validate_timeout(timeout: Any) -> None:
+    is_number = (
+        isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+    )
+    if not is_number or timeout <= 0:
+        raise ValueError("task timeout must be a positive number")
 
 
 def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
     """Decorator for marking a method as an agent task handler."""
+    _validate_timeout(timeout)
+
     def decorator(func: Callable) -> Callable:
         func.__task_config__ = {
             "name": name or func.__name__,
@@ -23,7 +34,10 @@ def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
                 )
                 return result
             except asyncio.TimeoutError:
-                raise TimeoutError(f"Task {name or func.__name__} timed out after {timeout}s")
+                task_name = name or func.__name__
+                raise TimeoutError(
+                    f"Task {task_name} timed out after {timeout}s"
+                )
 
         return wrapper
     return decorator
