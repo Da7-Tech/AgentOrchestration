@@ -2,32 +2,52 @@
 
 import argparse
 import sys
+from pathlib import Path
 
-from src.common.config import Config
 from src.common.logging import configure_logging
 
 
-def cli():
+def write_data(message):
+    print(message, file=sys.stdout)
+
+
+def write_error(message):
+    print(message, file=sys.stderr)
+
+
+def cli(argv=None):
     parser = argparse.ArgumentParser(description="Agent Orchestrator CLI")
     parser.add_argument("--config", "-c", help="Path to config file")
-    parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
+    parser.add_argument(
+        "--verbose", "-v", action="store_true", help="Enable verbose output"
+    )
 
-    subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    subparsers = parser.add_subparsers(
+        dest="command", help="Available commands"
+    )
 
-    init_parser = subparsers.add_parser("init", help="Initialize a new project")
+    init_parser = subparsers.add_parser(
+        "init", help="Initialize a new project"
+    )
     init_parser.add_argument("name", help="Project name")
 
-    deploy_parser = subparsers.add_parser("deploy", help="Deploy an agent")
+    deploy_parser = subparsers.add_parser(
+        "deploy", help="Deploy an agent"
+    )
     deploy_parser.add_argument("manifest", help="Path to agent manifest file")
 
     status_parser = subparsers.add_parser("status", help="Show agent status")
-    status_parser.add_argument("--watch", "-w", action="store_true", help="Watch mode")
+    status_parser.add_argument(
+        "--watch", "-w", action="store_true", help="Watch mode"
+    )
 
     logs_parser = subparsers.add_parser("logs", help="View agent logs")
     logs_parser.add_argument("agent_id", help="Agent ID")
-    logs_parser.add_argument("--tail", "-t", type=int, default=50, help="Number of lines")
+    logs_parser.add_argument(
+        "--tail", "-t", type=int, default=50, help="Number of lines"
+    )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.verbose:
         configure_logging("DEBUG")
@@ -35,20 +55,26 @@ def cli():
         configure_logging("INFO")
 
     if args.command == "init":
-        print(f"Initializing project: {args.name}")
+        write_data(f"Initializing project: {args.name}")
     elif args.command == "deploy":
-        print(f"Deploying agent from manifest: {args.manifest}")
+        if not Path(args.manifest).is_file():
+            write_error(f"error: manifest not found: {args.manifest}")
+            return 1
+        write_data(f"Deploying agent from manifest: {args.manifest}")
     elif args.command == "status":
-        print("Checking agent status...")
+        write_data("Checking agent status...")
     elif args.command == "logs":
-        print(f"Fetching logs for agent: {args.agent_id}")
+        write_data(f"Fetching logs for agent: {args.agent_id}")
     else:
-        parser.print_help()
-        sys.exit(1)
+        parser.print_help(file=sys.stderr)
+        write_error("error: command is required")
+        return 1
+
+    return 0
 
 
 if __name__ == "__main__":
-    cli()
+    raise SystemExit(cli())
 
 # 2019-01-03T18:44:00 update
 
