@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,49 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_retry_keeps_task_id_and_stops_after_terminal_failure(self):
+        self.scheduler.enqueue({"type": "test"})
+        import asyncio
+
+        first_attempt = asyncio.run(self.scheduler.dequeue())
+        task_id = first_attempt["id"]
+
+        assert self.scheduler.fail(task_id)
+        second_attempt = asyncio.run(self.scheduler.dequeue())
+        assert second_attempt["id"] == task_id
+        assert second_attempt["retries"] == 1
+
+        assert self.scheduler.fail(task_id)
+        third_attempt = asyncio.run(self.scheduler.dequeue())
+        assert third_attempt["id"] == task_id
+        assert third_attempt["retries"] == 2
+
+        assert not self.scheduler.fail(task_id)
+        assert asyncio.run(self.scheduler.dequeue()) is None
+
+        outcome = self.scheduler.terminal_outcome(task_id)
+        assert outcome["state"] == "failed"
+        assert outcome["retries"] == 3
+
+    def test_late_retry_after_completed_terminal_state_is_rejected(self):
+        self.scheduler.enqueue({"type": "test"})
+        import asyncio
+
+        task = asyncio.run(self.scheduler.dequeue())
+        task_id = task["id"]
+        stale_attempt = dict(task)
+
+        assert self.scheduler.complete(task_id)
+        self.scheduler._in_flight[task_id] = stale_attempt
+
+        assert not self.scheduler.fail(task_id)
+        assert asyncio.run(self.scheduler.dequeue()) is None
+        assert self.scheduler.terminal_outcome(task_id)["state"] == "completed"
+        assert (
+            self.scheduler.audit_records()[-1]["event"]
+            == "terminal_retry_rejected"
+        )
 
 # 2019-01-09T19:07:03 update
 

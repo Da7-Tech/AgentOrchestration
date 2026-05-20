@@ -1,6 +1,5 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
 import time
 from typing import Any, Dict, Optional
@@ -35,26 +34,40 @@ class TaskScheduler:
         self._queues: Dict[str, PriorityQueue] = {}
         self._scheduled: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
+        self._terminal_outcomes: Dict[str, Dict[str, Any]] = {}
+        self._audit_records = []
         self._max_retries = 3
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    def enqueue(
+        self, task: Dict, queue: str = "default", priority: int = 0
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
         task["retries"] = 0
+        task["state"] = "queued"
+        task["priority"] = priority
 
+        self._push_task(task, queue, priority)
+        return task_id
+
+    def _push_task(self, task: Dict, queue: str, priority: int = 0) -> None:
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
-        return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self, task: Dict, delay: float, queue: str = "default",
+        priority: int = 0
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         self._scheduled[task_id] = time.time() + delay
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    async def dequeue(
+        self, queue: str = "default", timeout: float = 1.0
+    ) -> Optional[Dict]:
         now = time.time()
         expired = [tid for tid, t in self._scheduled.items() if t <= now]
         for tid in expired:
@@ -63,23 +76,74 @@ class TaskScheduler:
                 self.enqueue(task, queue)
 
         if queue in self._queues and len(self._queues[queue]) > 0:
-            task = self._queues[queue].pop()
-            if task:
-                self._in_flight[task["id"]] = task
+            while len(self._queues[queue]) > 0:
+                task = self._queues[queue].pop()
+                if not task:
+                    continue
+                task_id = task["id"]
+                if task_id in self._terminal_outcomes:
+                    self._audit("stale_queue_entry_rejected", task_id, task)
+                    continue
+                task["state"] = "in_flight"
+                self._in_flight[task_id] = task
                 return task
         return None
 
     def complete(self, task_id: str) -> bool:
-        return self._in_flight.pop(task_id, None) is not None
+        if task_id in self._terminal_outcomes:
+            self._audit("terminal_complete_rejected", task_id)
+            return False
+
+        task = self._in_flight.pop(task_id, None)
+        if not task:
+            return False
+
+        self._record_terminal(task_id, task, "completed")
+        return True
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
+        if task_id in self._terminal_outcomes:
+            self._audit("terminal_retry_rejected", task_id)
+            return False
+
         task = self._in_flight.pop(task_id, None)
         if task:
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+                task["state"] = "queued"
+                self._push_task(task, queue, priority=task.get("priority", 0))
+                self._audit("retry_enqueued", task_id, task)
                 return True
+            self._record_terminal(task_id, task, "failed")
         return False
+
+    def terminal_outcome(self, task_id: str) -> Optional[Dict[str, Any]]:
+        return self._terminal_outcomes.get(task_id)
+
+    def audit_records(self):
+        return list(self._audit_records)
+
+    def _record_terminal(self, task_id: str, task: Dict, state: str) -> None:
+        task["state"] = state
+        self._terminal_outcomes[task_id] = {
+            "task_id": task_id,
+            "state": state,
+            "retries": task.get("retries", 0),
+            "finished_at": time.time(),
+        }
+        self._audit(f"terminal_{state}", task_id, task)
+
+    def _audit(
+        self, event: str, task_id: str, task: Optional[Dict] = None
+    ) -> None:
+        record = {
+            "event": event,
+            "task_id": task_id,
+        }
+        if task is not None:
+            record["retries"] = task.get("retries", 0)
+            record["state"] = task.get("state")
+        self._audit_records.append(record)
 
 # 2019-04-25T08:37:12 update
 
