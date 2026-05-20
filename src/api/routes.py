@@ -1,22 +1,37 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from fastapi import APIRouter, Header, HTTPException, Response
+from typing import Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.api.artifacts import (
+    ArtifactAccessError,
+    ArtifactDownloadService,
+    ArtifactNotFoundError,
+    ArtifactStore,
+)
 
 router = APIRouter()
 registry = AgentRegistry()
+artifact_store = ArtifactStore()
+artifact_downloads = ArtifactDownloadService(artifact_store)
 
 
 @router.get("/agents")
-async def list_agents(status: Optional[str] = None, group: Optional[str] = None):
+async def list_agents(
+    status: Optional[str] = None,
+    group: Optional[str] = None,
+):
     status_filter = AgentStatus(status) if status else None
     return {"agents": registry.list(status=status_filter, group=group)}
 
 
 @router.post("/agents")
-async def register_agent(name: str, agent_type: str, config: Optional[Dict] = None):
+async def register_agent(
+    name: str,
+    agent_type: str,
+    config: Optional[Dict] = None,
+):
     agent_id = registry.register(name, agent_type, config)
     return {"agent_id": agent_id, "status": "registered"}
 
@@ -53,6 +68,39 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.get("/artifacts/{artifact_id}/download")
+async def download_artifact(
+    artifact_id: str,
+    workspace_id: str = Header(..., alias="X-Workspace-Id"),
+    workspace_role: str = Header(..., alias="X-Workspace-Role"),
+):
+    try:
+        artifact = artifact_downloads.download(
+            artifact_id,
+            workspace_id,
+            workspace_role,
+        )
+    except ArtifactAccessError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ArtifactNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail="Artifact not found",
+        ) from exc
+
+    return Response(
+        content=artifact.content,
+        media_type=artifact.content_type,
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{artifact.filename}"'
+            ),
+            "X-Artifact-Id": artifact.artifact_id,
+            "X-Workspace-Id": artifact.workspace_id,
+        },
+    )
 
 # 2019-03-18T11:10:18 update
 
