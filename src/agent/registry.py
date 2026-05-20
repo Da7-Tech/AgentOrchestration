@@ -1,10 +1,15 @@
 """Agent Registry — Manages agent lifecycle and metadata."""
 
-import json
+import re
 import time
 import uuid
 from enum import Enum
+from pathlib import PurePosixPath
 from typing import Any, Dict, List, Optional
+
+
+_HANDLER_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_INVALID_HANDLER_MESSAGE = "Invalid handler name for local metadata path"
 
 
 class AgentStatus(Enum):
@@ -21,8 +26,55 @@ class AgentRegistry:
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self._metadata_paths: Dict[str, str] = {}
+        self._audit_records: List[Dict[str, str]] = []
 
-    def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
+    @property
+    def audit_records(self) -> List[Dict[str, str]]:
+        return list(self._audit_records)
+
+    def _record_metadata_decision(self, decision: str, reason: str) -> None:
+        self._audit_records.append(
+            {
+                "event": "handler_metadata_path",
+                "decision": decision,
+                "reason": reason,
+            }
+        )
+
+    def _validate_handler_name(self, handler_name: str) -> List[str]:
+        if not isinstance(handler_name, str) or not handler_name.strip():
+            self._record_metadata_decision("reject", "empty_handler")
+            raise ValueError(_INVALID_HANDLER_MESSAGE)
+
+        if any(separator in handler_name for separator in ("/", "\\")):
+            self._record_metadata_decision("reject", "path_separator")
+            raise ValueError(_INVALID_HANDLER_MESSAGE)
+
+        segments = handler_name.split(".")
+        for segment in segments:
+            if segment in {"", ".", ".."}:
+                self._record_metadata_decision("reject", "traversal_segment")
+                raise ValueError(_INVALID_HANDLER_MESSAGE)
+            if not _HANDLER_SEGMENT_RE.fullmatch(segment):
+                self._record_metadata_decision("reject", "invalid_segment")
+                raise ValueError(_INVALID_HANDLER_MESSAGE)
+
+        return segments
+
+    def metadata_path_for_handler(self, handler_name: str) -> str:
+        segments = self._validate_handler_name(handler_name)
+        path = PurePosixPath("plugins", *segments, "metadata.json")
+        self._record_metadata_decision("allow", "validated_handler")
+        return str(path)
+
+    def register(
+        self,
+        name: str,
+        agent_type: str,
+        config: Optional[Dict] = None,
+    ) -> str:
+        metadata_path = self.metadata_path_for_handler(agent_type)
         agent_id = str(uuid.uuid4())
         timestamp = time.time()
         self._agents[agent_id] = {
@@ -36,16 +88,24 @@ class AgentRegistry:
             "version": "1.0.0",
             "metrics": {"tasks_completed": 0, "errors": 0, "uptime": 0},
         }
+        self._metadata_paths[agent_id] = metadata_path
         group = agent_type.split(".")[0]
         if group not in self._index:
             self._index[group] = []
         self._index[group].append(agent_id)
         return agent_id
 
+    def get_metadata_path(self, agent_id: str) -> Optional[str]:
+        return self._metadata_paths.get(agent_id)
+
     def get(self, agent_id: str) -> Optional[Dict[str, Any]]:
         return self._agents.get(agent_id)
 
-    def list(self, status: Optional[AgentStatus] = None, group: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list(
+        self,
+        status: Optional[AgentStatus] = None,
+        group: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         agents = self._agents.values()
         if status:
             agents = [a for a in agents if a["status"] == status.value]
@@ -65,6 +125,7 @@ class AgentRegistry:
         if agent_id not in self._agents:
             return False
         agent = self._agents.pop(agent_id)
+        self._metadata_paths.pop(agent_id, None)
         group = agent["type"].split(".")[0]
         if group in self._index and agent_id in self._index[group]:
             self._index[group].remove(agent_id)
