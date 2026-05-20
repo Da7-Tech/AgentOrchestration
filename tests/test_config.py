@@ -1,5 +1,6 @@
 import pytest
-from src.common.config import Config
+from src.common.config import Config, MAX_CONFIG_FILE_BYTES
+from src.common.errors import ConfigurationError
 
 
 class TestConfig:
@@ -9,6 +10,25 @@ class TestConfig:
         config = Config(str(config_file))
         assert config.get("app.name") == "test"
         assert config.get("app.port") == 8080
+
+    def test_rejects_oversized_config_before_parsing(self, tmp_path):
+        config_file = tmp_path / "large.json"
+        config_file.write_text("x" * (MAX_CONFIG_FILE_BYTES + 1))
+
+        with pytest.raises(ConfigurationError, match="maximum size"):
+            Config(str(config_file))
+
+    def test_oversized_load_preserves_existing_config_state(self, tmp_path):
+        valid_file = tmp_path / "valid.json"
+        oversized_file = tmp_path / "oversized.json"
+        valid_file.write_text('{"app": {"name": "stable"}}')
+        oversized_file.write_text("x" * (MAX_CONFIG_FILE_BYTES + 1))
+        config = Config(str(valid_file))
+
+        with pytest.raises(ConfigurationError):
+            config.load(str(oversized_file))
+
+        assert config.get("app.name") == "stable"
 
     def test_default_value(self):
         config = Config()

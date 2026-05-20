@@ -4,8 +4,15 @@ import os
 import json
 from typing import Any, Dict, Optional
 
+from src.common.errors import ConfigurationError
+
+
+MAX_CONFIG_FILE_BYTES = 1024 * 1024
+
 
 class Config:
+    MAX_CONFIG_FILE_BYTES = MAX_CONFIG_FILE_BYTES
+
     def __init__(self, config_path: Optional[str] = None):
         self._data: Dict[str, Any] = {}
         if config_path:
@@ -13,8 +20,15 @@ class Config:
         self._load_env_overrides()
 
     def load(self, path: str) -> None:
+        file_size = os.path.getsize(path)
+        if file_size > self.MAX_CONFIG_FILE_BYTES:
+            raise ConfigurationError(
+                "config file exceeds maximum size "
+                f"of {self.MAX_CONFIG_FILE_BYTES} bytes"
+            )
         with open(path) as f:
-            self._data = json.load(f)
+            data = json.load(f)
+        self._data = data
 
     def _load_env_overrides(self) -> None:
         prefix = "AO_"
