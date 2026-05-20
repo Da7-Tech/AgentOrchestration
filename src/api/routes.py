@@ -1,8 +1,10 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from fastapi import APIRouter, Body, HTTPException
+from typing import Any, Dict, Optional
 
+from src.api.agent_config import AgentConfigBatchError
+from src.api.agent_config import batch_update_agent_config
 from src.agent import AgentRegistry, AgentStatus
 
 router = APIRouter()
@@ -10,15 +12,30 @@ registry = AgentRegistry()
 
 
 @router.get("/agents")
-async def list_agents(status: Optional[str] = None, group: Optional[str] = None):
+async def list_agents(
+    status: Optional[str] = None,
+    group: Optional[str] = None,
+):
     status_filter = AgentStatus(status) if status else None
     return {"agents": registry.list(status=status_filter, group=group)}
 
 
 @router.post("/agents")
-async def register_agent(name: str, agent_type: str, config: Optional[Dict] = None):
+async def register_agent(
+    name: str,
+    agent_type: str,
+    config: Optional[Dict] = None,
+):
     agent_id = registry.register(name, agent_type, config)
     return {"agent_id": agent_id, "status": "registered"}
+
+
+@router.patch("/agents/config/batch")
+async def update_agent_config_batch(payload: Dict[str, Any] = Body(...)):
+    try:
+        return batch_update_agent_config(registry, payload)
+    except AgentConfigBatchError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail)
 
 
 @router.get("/agents/{agent_id}")
