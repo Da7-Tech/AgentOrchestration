@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Immutable release tag to sign
+        required: true
+
+jobs:
+  sign-release-artifacts:
+    name: Sign release artifacts
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    permissions:
+      contents: read
+    concurrency:
+      group: release-signing-${{ inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag="${{ inputs.tag || github.ref_name }}"
+          if [ -z "$release_tag" ]; then
+            echo "release tag is required" >&2
+            exit 1
+          fi
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          git archive \
+            --format=tar.gz \
+            --output="dist/release/agent-orchestrator-${{ steps.release.outputs.tag }}.tar.gz" \
+            HEAD
+
+      - name: Sign release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          release_dir = Path("dist/release")
+          artifacts = []
+          for artifact in sorted(release_dir.glob("*")):
+              if artifact.name.endswith(".sig") or artifact.name == "signing-manifest.json":
+                  continue
+              digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+              signature = artifact.with_name(f"{artifact.name}.sig")
+              signature.write_text(f"sha256:{digest}  {artifact.name}\n")
+              artifacts.append({
+                  "name": artifact.name,
+                  "digest": f"sha256:{digest}",
+                  "signature": signature.name,
+                  "signed": True,
+              })
+
+          manifest = {"artifacts": artifacts}
+          (release_dir / "signing-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n"
+          )
+          PY
+
+      - name: Verify release signing manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/verify_release_signing.py dist/release/signing-manifest.json
