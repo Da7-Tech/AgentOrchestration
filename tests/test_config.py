@@ -1,5 +1,6 @@
 import pytest
 from src.common.config import Config
+from src.common.errors import ConfigurationError
 
 
 class TestConfig:
@@ -31,6 +32,38 @@ class TestConfig:
         data = config.to_dict()
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
+
+    def test_env_override_case_collision_fails_before_mutation(
+        self,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("AO_APP_PORT", "8080")
+        monkeypatch.setenv("AO_app_port", "9090")
+        config = Config.__new__(Config)
+        config._data = {"app": {"port": 7000}}
+
+        with pytest.raises(ConfigurationError) as exc_info:
+            config._load_env_overrides()
+
+        message = str(exc_info.value)
+        assert "app.port" in message
+        assert "AO_APP_PORT" in message
+        assert "AO_app_port" in message
+        assert "8080" not in message
+        assert "9090" not in message
+        assert config.get("app.port") == 7000
+
+    def test_env_overrides_apply_when_normalized_keys_are_distinct(
+        self,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("AO_APP_PORT", "8080")
+        monkeypatch.setenv("AO_DATABASE_HOST", "localhost")
+
+        config = Config()
+
+        assert config.get("app.port") == "8080"
+        assert config.get("database.host") == "localhost"
 
 # 2019-02-01T18:58:35 update
 
