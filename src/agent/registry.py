@@ -1,10 +1,9 @@
 """Agent Registry — Manages agent lifecycle and metadata."""
 
-import json
 import time
 import uuid
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class AgentStatus(Enum):
@@ -17,20 +16,36 @@ class AgentStatus(Enum):
 
 
 class AgentRegistry:
+    UNROUTABLE_STATUSES = {
+        AgentStatus.PAUSED.value,
+        AgentStatus.STOPPED.value,
+        AgentStatus.FAILED.value,
+        AgentStatus.TERMINATED.value,
+    }
+
     def __init__(self, storage_backend: str = "memory"):
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self._route_cache: Dict[Tuple[str, Optional[str], bool], str] = {}
+        self._audit_records: List[Dict[str, Any]] = []
 
-    def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
+    def register(
+        self,
+        name: str,
+        agent_type: str,
+        config: Optional[Dict] = None,
+    ) -> str:
         agent_id = str(uuid.uuid4())
         timestamp = time.time()
+        config = config or {}
         self._agents[agent_id] = {
             "id": agent_id,
             "name": name,
             "type": agent_type,
             "status": AgentStatus.PENDING.value,
-            "config": config or {},
+            "config": config,
+            "health": self._initial_health(config, timestamp),
             "created_at": timestamp,
             "updated_at": timestamp,
             "version": "1.0.0",
@@ -40,12 +55,17 @@ class AgentRegistry:
         if group not in self._index:
             self._index[group] = []
         self._index[group].append(agent_id)
+        self._invalidate_route_cache("register", agent_type)
         return agent_id
 
     def get(self, agent_id: str) -> Optional[Dict[str, Any]]:
         return self._agents.get(agent_id)
 
-    def list(self, status: Optional[AgentStatus] = None, group: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list(
+        self,
+        status: Optional[AgentStatus] = None,
+        group: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         agents = self._agents.values()
         if status:
             agents = [a for a in agents if a["status"] == status.value]
@@ -59,7 +79,56 @@ class AgentRegistry:
             return False
         self._agents[agent_id]["status"] = status.value
         self._agents[agent_id]["updated_at"] = time.time()
+        self._invalidate_route_cache(
+            "status_update",
+            self._agents[agent_id]["type"],
+        )
         return True
+
+    def update_health(
+        self,
+        agent_id: str,
+        healthy: bool,
+        reason: Optional[str] = None,
+    ) -> bool:
+        if agent_id not in self._agents:
+            return False
+        agent = self._agents[agent_id]
+        agent["health"] = {
+            "healthy": bool(healthy),
+            "reason": reason,
+            "updated_at": time.time(),
+        }
+        agent["updated_at"] = time.time()
+        self._invalidate_route_cache("health_update", agent["type"])
+        return True
+
+    def resolve(
+        self,
+        agent_type: str,
+        required_capability: Optional[str] = None,
+        include_unhealthy: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        cache_key = (agent_type, required_capability, include_unhealthy)
+        cached_agent_id = self._route_cache.get(cache_key)
+        if cached_agent_id and cached_agent_id in self._agents:
+            return self._agents[cached_agent_id]
+
+        for agent in self._agents.values():
+            if agent["type"] != agent_type:
+                continue
+            if (
+                required_capability
+                and required_capability not in self._capabilities(agent)
+            ):
+                self._record_route_deferral(agent, "capability_mismatch")
+                continue
+            if not include_unhealthy and not self._is_routable(agent):
+                self._record_route_deferral(agent, "handler_not_healthy")
+                continue
+            self._route_cache[cache_key] = agent["id"]
+            return agent
+        return None
 
     def delete(self, agent_id: str) -> bool:
         if agent_id not in self._agents:
@@ -68,10 +137,67 @@ class AgentRegistry:
         group = agent["type"].split(".")[0]
         if group in self._index and agent_id in self._index[group]:
             self._index[group].remove(agent_id)
+        self._invalidate_route_cache("delete", agent["type"])
         return True
 
     def count(self) -> int:
         return len(self._agents)
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return list(self._audit_records)
+
+    def _initial_health(
+        self,
+        config: Dict[str, Any],
+        timestamp: float,
+    ) -> Dict[str, Any]:
+        health_config = config.get("health", {})
+        if isinstance(health_config, dict):
+            healthy = bool(
+                health_config.get("healthy", config.get("healthy", True))
+            )
+            reason = health_config.get("reason")
+        else:
+            healthy = bool(health_config)
+            reason = None
+        return {
+            "healthy": healthy,
+            "reason": reason,
+            "updated_at": timestamp,
+        }
+
+    def _capabilities(self, agent: Dict[str, Any]) -> List[str]:
+        capabilities = agent.get("config", {}).get("capabilities", [])
+        return list(capabilities) if isinstance(capabilities, list) else []
+
+    def _is_routable(self, agent: Dict[str, Any]) -> bool:
+        return (
+            agent.get("status") not in self.UNROUTABLE_STATUSES
+            and agent.get("health", {}).get("healthy") is True
+        )
+
+    def _record_route_deferral(
+        self,
+        agent: Dict[str, Any],
+        reason: str,
+    ) -> None:
+        self._audit_records.append({
+            "action": "route_deferred",
+            "reason": reason,
+            "agent_type": agent["type"],
+            "agent_id": agent["id"],
+            "status": agent["status"],
+            "healthy": agent.get("health", {}).get("healthy") is True,
+        })
+
+    def _invalidate_route_cache(self, action: str, agent_type: str) -> None:
+        if self._route_cache:
+            self._audit_records.append({
+                "action": "route_cache_invalidated",
+                "reason": action,
+                "agent_type": agent_type,
+            })
+        self._route_cache.clear()
 
 # 2019-01-29T11:24:49 update
 

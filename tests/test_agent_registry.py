@@ -1,4 +1,3 @@
-import pytest
 from src.agent.registry import AgentRegistry, AgentStatus
 
 
@@ -33,6 +32,58 @@ class TestAgentRegistry:
         self.registry.register("agent-2", "monitor.watcher")
         workers = self.registry.list(group="worker")
         assert len(workers) == 1
+
+    def test_resolve_skips_unhealthy_handler_during_rolling_deploy(self):
+        old_id = self.registry.register("agent-1", "worker.processor")
+        new_id = self.registry.register("agent-2", "worker.processor")
+
+        assert self.registry.update_health(
+            old_id,
+            healthy=False,
+            reason="draining",
+        )
+
+        resolved = self.registry.resolve("worker.processor")
+        assert resolved["id"] == new_id
+
+        audit_record = self.registry.audit_records()[-1]
+        assert audit_record == {
+            "action": "route_deferred",
+            "reason": "handler_not_healthy",
+            "agent_type": "worker.processor",
+            "agent_id": old_id,
+            "status": AgentStatus.PENDING.value,
+            "healthy": False,
+        }
+
+    def test_cached_resolution_invalidates_on_health_change(self):
+        primary_id = self.registry.register("agent-1", "worker.processor")
+        fallback_id = self.registry.register("agent-2", "worker.processor")
+
+        assert self.registry.resolve("worker.processor")["id"] == primary_id
+        assert self.registry.update_health(primary_id, healthy=False)
+
+        assert self.registry.resolve("worker.processor")["id"] == fallback_id
+        audit_records = self.registry.audit_records()
+        assert any(
+            record["action"] == "route_cache_invalidated"
+            and record["reason"] == "health_update"
+            for record in audit_records
+        )
+
+    def test_resolve_requires_capability_without_exposing_config(self):
+        self.registry.register("agent-1", "worker.processor", {
+            "capabilities": ["summarize"],
+            "token": "secret-token",
+        })
+
+        assert self.registry.resolve(
+            "worker.processor",
+            required_capability="translate",
+        ) is None
+        audit_record = self.registry.audit_records()[-1]
+        assert audit_record["reason"] == "capability_mismatch"
+        assert "secret-token" not in str(audit_record)
 
     def test_update_status(self):
         agent_id = self.registry.register("test-agent", "worker.processor")
