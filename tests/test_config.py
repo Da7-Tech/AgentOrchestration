@@ -1,4 +1,3 @@
-import pytest
 from src.common.config import Config
 
 
@@ -31,6 +30,45 @@ class TestConfig:
         data = config.to_dict()
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
+
+    def test_config_owns_nested_state_at_boundaries(self):
+        source = {
+            "app": {
+                "name": "original",
+                "features": ["audit", {"retention": True}],
+            }
+        }
+        config = Config(data=source)
+
+        source["app"]["name"] = "mutated"
+        source["app"]["features"][1]["retention"] = False
+
+        assert config.get("app.name") == "original"
+        assert config.get("app.features")[1]["retention"] is True
+
+        read_value = config.get("app.features")
+        read_value[1]["retention"] = False
+
+        assert config.get("app.features")[1]["retention"] is True
+
+        external_value = {"limits": {"retries": [1, 2]}}
+        config.set("runtime.policy", external_value)
+        external_value["limits"]["retries"].append(3)
+
+        assert config.get("runtime.policy.limits.retries") == [1, 2]
+
+        exported = config.to_dict()
+        exported["app"]["features"][1]["retention"] = False
+        exported["runtime"]["policy"]["limits"]["retries"].append(99)
+
+        assert config.get("app.features")[1]["retention"] is True
+        assert config.get("runtime.policy.limits.retries") == [1, 2]
+
+        reload_source = {"app": {"features": [{"retention": "fresh"}]}}
+        config.load_dict(reload_source)
+        reload_source["app"]["features"][0]["retention"] = "mutated"
+
+        assert config.get("app.features")[0]["retention"] == "fresh"
 
 # 2019-02-01T18:58:35 update
 
