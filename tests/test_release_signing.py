@@ -60,6 +60,32 @@ def test_release_workflow_builds_manifest_before_verification():
     )
 
 
+def test_release_workflow_cleans_partial_state_on_cancel_or_failure():
+    workflow = load_workflow()
+    steps = workflow["jobs"]["sign-release-artifacts"]["steps"]
+    cleanup_steps = [
+        step for step in steps
+        if step.get("name") == "Cleanup partial signing state"
+    ]
+
+    assert cleanup_steps
+    cleanup = cleanup_steps[0]
+    assert cleanup["if"] == "${{ always() && (cancelled() || failure()) }}"
+    assert "dist/release/*.sig" in cleanup["run"]
+    assert "signing-manifest.json" in cleanup["run"]
+
+
+def test_release_cleanup_runs_after_manifest_verification():
+    workflow = load_workflow()
+    steps = workflow["jobs"]["sign-release-artifacts"]["steps"]
+    step_names = [step.get("name") for step in steps]
+
+    verify_index = step_names.index("Verify release signing manifest")
+    cleanup_index = step_names.index("Cleanup partial signing state")
+
+    assert verify_index < cleanup_index
+
+
 def test_partial_signing_manifest_fails():
     error = "partial release signing state"
     with pytest.raises(ReleaseSigningError, match=error):

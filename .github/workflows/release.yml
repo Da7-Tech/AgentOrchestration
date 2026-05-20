@@ -81,3 +81,11 @@ jobs:
         run: |
           set -euo pipefail
           python scripts/verify_release_signing.py dist/release/signing-manifest.json
+
+      - name: Cleanup partial signing state
+        if: ${{ always() && (cancelled() || failure()) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f dist/release/*.sig dist/release/signing-manifest.json
+          echo "partial release signing state cleaned up"
