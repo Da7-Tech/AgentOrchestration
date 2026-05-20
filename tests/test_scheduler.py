@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,36 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_dequeue_defers_workflow_during_blackout_window(self):
+        current_time = [1000.0]
+        scheduler = TaskScheduler(time_provider=lambda: current_time[0])
+
+        task_id = scheduler.enqueue({
+            "type": "workflow-step",
+            "workflow_id": "wf-123",
+            "workflow_policy": {
+                "blackout_windows": [
+                    {"start": 900.0, "end": 1200.0},
+                ],
+            },
+        })
+
+        import asyncio
+        assert asyncio.run(scheduler.dequeue()) is None
+        assert scheduler.policy_decisions == [{
+            "task_id": task_id,
+            "workflow_id": "wf-123",
+            "action": "deferred",
+            "reason": "workflow_blackout_window",
+            "defer_until": 1200.0,
+        }]
+
+        current_time[0] = 1201.0
+        task = asyncio.run(scheduler.dequeue())
+        assert task is not None
+        assert task["id"] == task_id
+        assert task["type"] == "workflow-step"
 
 # 2019-01-09T19:07:03 update
 

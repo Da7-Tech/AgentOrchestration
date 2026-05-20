@@ -1,9 +1,8 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 
@@ -31,40 +30,100 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(self, time_provider: Callable[[], float] = time.time):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict[str, Any]] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+        self._time_provider = time_provider
+        self._policy_decision_limit = 1000
+        self.policy_decisions: List[Dict[str, Any]] = []
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
-        task["enqueued_at"] = time.time()
+        task["enqueued_at"] = self._time_provider()
         task["retries"] = 0
+        task["priority"] = priority
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["scheduled_at"] = self._time_provider()
+        task["retries"] = task.get("retries", 0)
+        task["priority"] = priority
+        self._schedule_existing(
+            task,
+            self._time_provider() + delay,
+            queue,
+            priority,
+        )
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
+        now = self._time_provider()
+        expired = [
+            tid
+            for tid, entry in self._scheduled.items()
+            if entry["ready_at"] <= now
+        ]
         for tid in expired:
-            task = self._scheduled.pop(tid)
+            entry = self._scheduled.pop(tid)
+            task = entry["task"]
             if task:
-                self.enqueue(task, queue)
+                blackout_until = self._blackout_until(task, now)
+                if blackout_until is not None:
+                    self._record_policy_decision(
+                        task,
+                        "deferred",
+                        blackout_until,
+                    )
+                    self._schedule_existing(
+                        task,
+                        blackout_until,
+                        entry["queue"],
+                        entry["priority"],
+                    )
+                    continue
+                self._push_existing(task, entry["queue"], entry["priority"])
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
             if task:
+                blackout_until = self._blackout_until(task, now)
+                if blackout_until is not None:
+                    self._record_policy_decision(
+                        task,
+                        "deferred",
+                        blackout_until,
+                    )
+                    self._schedule_existing(
+                        task,
+                        blackout_until,
+                        queue,
+                        task.get("priority", 0),
+                    )
+                    return None
                 self._in_flight[task["id"]] = task
                 return task
         return None
@@ -80,6 +139,123 @@ class TaskScheduler:
                 self.enqueue(task, queue, priority=task.get("priority", 0))
                 return True
         return False
+
+    def _push_existing(self, task: Dict, queue: str, priority: int) -> None:
+        if queue not in self._queues:
+            self._queues[queue] = PriorityQueue()
+        self._queues[queue].push(task, priority)
+
+    def _schedule_existing(
+        self,
+        task: Dict,
+        ready_at: float,
+        queue: str,
+        priority: int,
+    ) -> None:
+        self._scheduled[task["id"]] = {
+            "task": task,
+            "ready_at": ready_at,
+            "queue": queue,
+            "priority": priority,
+        }
+
+    def _workflow_policy(self, task: Dict) -> Dict[str, Any]:
+        workflow = task.get("workflow")
+        if (
+            isinstance(workflow, dict)
+            and isinstance(workflow.get("policy"), dict)
+        ):
+            return workflow["policy"]
+        policy = task.get("workflow_policy") or task.get("policy")
+        return policy if isinstance(policy, dict) else {}
+
+    def _blackout_until(self, task: Dict, now: float) -> Optional[float]:
+        policy = self._workflow_policy(task)
+        windows = (
+            task.get("blackout_windows")
+            or policy.get("blackout_windows")
+            or []
+        )
+        for window in windows:
+            parsed = self._parse_blackout_window(window, now)
+            if parsed is None:
+                continue
+            start, end = parsed
+            if start <= now < end:
+                return end
+        return None
+
+    def _parse_blackout_window(
+        self,
+        window: Any,
+        now: float,
+    ) -> Optional[Tuple[float, float]]:
+        if isinstance(window, dict):
+            start = window.get("start")
+            end = window.get("end")
+        elif isinstance(window, (list, tuple)) and len(window) == 2:
+            start, end = window
+        else:
+            return None
+
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+            if end <= start:
+                return None
+            return float(start), float(end)
+
+        start_seconds = self._parse_time_of_day(start)
+        end_seconds = self._parse_time_of_day(end)
+        if start_seconds is None or end_seconds is None:
+            return None
+
+        current = time.localtime(now)
+        day_start = now - (
+            current.tm_hour * 3600
+            + current.tm_min * 60
+            + current.tm_sec
+        )
+        current_seconds = (
+            current.tm_hour * 3600
+            + current.tm_min * 60
+            + current.tm_sec
+        )
+        if start_seconds <= end_seconds:
+            return day_start + start_seconds, day_start + end_seconds
+        if current_seconds >= start_seconds:
+            return day_start + start_seconds, day_start + 86400 + end_seconds
+        return day_start - 86400 + start_seconds, day_start + end_seconds
+
+    def _parse_time_of_day(self, value: Any) -> Optional[int]:
+        if not isinstance(value, str):
+            return None
+        parts = value.split(":")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            hour = int(parts[0])
+            minute = int(parts[1])
+            second = int(parts[2]) if len(parts) == 3 else 0
+        except ValueError:
+            return None
+        if not (0 <= hour < 24 and 0 <= minute < 60 and 0 <= second < 60):
+            return None
+        return hour * 3600 + minute * 60 + second
+
+    def _record_policy_decision(
+        self,
+        task: Dict,
+        action: str,
+        defer_until: float,
+    ) -> None:
+        self.policy_decisions.append({
+            "task_id": task.get("id"),
+            "workflow_id": task.get("workflow_id"),
+            "action": action,
+            "reason": "workflow_blackout_window",
+            "defer_until": defer_until,
+        })
+        if len(self.policy_decisions) > self._policy_decision_limit:
+            self.policy_decisions.pop(0)
 
 # 2019-04-25T08:37:12 update
 
