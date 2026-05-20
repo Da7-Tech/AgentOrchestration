@@ -1,5 +1,7 @@
 import pytest
+from src.agent.sandbox import ResourceLimits
 from src.common.config import Config
+from src.common.errors import ConfigurationError
 
 
 class TestConfig:
@@ -31,6 +33,35 @@ class TestConfig:
         data = config.to_dict()
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
+
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("cpu_time", 0),
+            ("cpu_time", -1),
+            ("memory_mb", "-512"),
+            ("disk_mb", "not-a-number"),
+            ("disk_mb", True),
+        ],
+    )
+    def test_resource_limit_config_rejects_invalid_values(self, name, value):
+        with pytest.raises(ConfigurationError, match=name):
+            Config.validate_resource_limit_value(name, value)
+
+    def test_resource_limit_config_accepts_positive_numbers(self):
+        assert Config.validate_resource_limit_value("cpu_time", 30) == 30
+        assert Config.validate_resource_limit_value("memory_mb", "512") == 512
+
+    def test_resource_limits_validate_config_boundary(self):
+        limits = ResourceLimits(cpu_time="30", memory_mb="512", disk_mb=100)
+
+        assert limits.cpu_time == 30
+        assert limits.memory_mb == 512
+        assert limits.disk_mb == 100
+
+    def test_resource_limits_reject_negative_config_before_sandbox_use(self):
+        with pytest.raises(ConfigurationError, match="memory_mb"):
+            ResourceLimits(memory_mb=-1)
 
 # 2019-02-01T18:58:35 update
 

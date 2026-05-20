@@ -4,6 +4,8 @@ import os
 import json
 from typing import Any, Dict, Optional
 
+from .errors import ConfigurationError
+
 
 class Config:
     def __init__(self, config_path: Optional[str] = None):
@@ -46,6 +48,27 @@ class Config:
 
     def set(self, key: str, value: Any) -> None:
         self._set_nested(key, value)
+
+    @staticmethod
+    def validate_resource_limit_value(name: str, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ConfigurationError(f"{name} must be a positive integer")
+
+        if isinstance(value, int):
+            parsed = value
+        elif isinstance(value, str):
+            try:
+                parsed = int(value.strip())
+            except ValueError as exc:
+                raise ConfigurationError(
+                    f"{name} must be a positive integer"
+                ) from exc
+        else:
+            raise ConfigurationError(f"{name} must be a positive integer")
+
+        if parsed <= 0:
+            raise ConfigurationError(f"{name} must be greater than zero")
+        return parsed
 
     def to_dict(self) -> Dict:
         return self._data
