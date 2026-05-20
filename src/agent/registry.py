@@ -1,10 +1,9 @@
 """Agent Registry — Manages agent lifecycle and metadata."""
 
-import json
 import time
 import uuid
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class AgentStatus(Enum):
@@ -17,12 +16,29 @@ class AgentStatus(Enum):
 
 
 class AgentRegistry:
+    DISABLED_STATUSES = {
+        AgentStatus.PAUSED.value,
+        AgentStatus.STOPPED.value,
+        AgentStatus.FAILED.value,
+        AgentStatus.TERMINATED.value,
+    }
+
     def __init__(self, storage_backend: str = "memory"):
         self.storage_backend = storage_backend
         self._agents: Dict[str, Dict[str, Any]] = {}
         self._index: Dict[str, List[str]] = {}
+        self._list_cache: Dict[
+            Tuple[Optional[str], Optional[str], bool],
+            List[str],
+        ] = {}
+        self._audit_records: List[Dict[str, Any]] = []
 
-    def register(self, name: str, agent_type: str, config: Optional[Dict] = None) -> str:
+    def register(
+        self,
+        name: str,
+        agent_type: str,
+        config: Optional[Dict] = None,
+    ) -> str:
         agent_id = str(uuid.uuid4())
         timestamp = time.time()
         self._agents[agent_id] = {
@@ -40,25 +56,78 @@ class AgentRegistry:
         if group not in self._index:
             self._index[group] = []
         self._index[group].append(agent_id)
+        self._invalidate_listing_cache("register", agent_type=agent_type)
         return agent_id
 
     def get(self, agent_id: str) -> Optional[Dict[str, Any]]:
         return self._agents.get(agent_id)
 
-    def list(self, status: Optional[AgentStatus] = None, group: Optional[str] = None) -> List[Dict[str, Any]]:
-        agents = self._agents.values()
+    def list(
+        self,
+        status: Optional[AgentStatus] = None,
+        group: Optional[str] = None,
+        include_disabled: bool = False,
+    ) -> List[Dict[str, Any]]:
+        cache_key = (status.value if status else None, group, include_disabled)
+        if cache_key in self._list_cache:
+            agent_ids = self._list_cache[cache_key]
+            return [
+                self._agents[agent_id]
+                for agent_id in agent_ids
+                if agent_id in self._agents
+            ]
+
+        agents = list(self._agents.values())
         if status:
             agents = [a for a in agents if a["status"] == status.value]
         if group:
             agent_ids = self._index.get(group, [])
             agents = [a for a in agents if a["id"] in agent_ids]
+        if not include_disabled:
+            visible_agents = []
+            for agent in agents:
+                if self._is_disabled(agent):
+                    self._audit_records.append({
+                        "action": "list_filtered",
+                        "reason": "disabled_agent_hidden",
+                        "agent_type": agent["type"],
+                        "status": agent["status"],
+                    })
+                    continue
+                visible_agents.append(agent)
+            agents = visible_agents
+
+        self._list_cache[cache_key] = [agent["id"] for agent in agents]
         return list(agents)
+
+    def resolve(
+        self,
+        agent_type: str,
+        include_disabled: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        for agent in self._agents.values():
+            if agent["type"] != agent_type:
+                continue
+            if not include_disabled and self._is_disabled(agent):
+                self._audit_records.append({
+                    "action": "resolve_deferred",
+                    "reason": "disabled_agent_hidden",
+                    "agent_type": agent["type"],
+                    "status": agent["status"],
+                })
+                continue
+            return agent
+        return None
 
     def update_status(self, agent_id: str, status: AgentStatus) -> bool:
         if agent_id not in self._agents:
             return False
         self._agents[agent_id]["status"] = status.value
         self._agents[agent_id]["updated_at"] = time.time()
+        self._invalidate_listing_cache(
+            "status_update",
+            agent_type=self._agents[agent_id]["type"],
+        )
         return True
 
     def delete(self, agent_id: str) -> bool:
@@ -68,10 +137,31 @@ class AgentRegistry:
         group = agent["type"].split(".")[0]
         if group in self._index and agent_id in self._index[group]:
             self._index[group].remove(agent_id)
+        self._invalidate_listing_cache("delete", agent_type=agent["type"])
         return True
 
     def count(self) -> int:
         return len(self._agents)
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return list(self._audit_records)
+
+    def _is_disabled(self, agent: Dict[str, Any]) -> bool:
+        config = agent.get("config") or {}
+        return (
+            agent.get("status") in self.DISABLED_STATUSES
+            or config.get("enabled") is False
+            or config.get("disabled") is True
+        )
+
+    def _invalidate_listing_cache(self, action: str, agent_type: str) -> None:
+        if self._list_cache:
+            self._audit_records.append({
+                "action": "cache_invalidated",
+                "reason": action,
+                "agent_type": agent_type,
+            })
+        self._list_cache.clear()
 
 # 2019-01-29T11:24:49 update
 

@@ -1,4 +1,3 @@
-import pytest
 from src.agent.registry import AgentRegistry, AgentStatus
 
 
@@ -33,6 +32,63 @@ class TestAgentRegistry:
         self.registry.register("agent-2", "monitor.watcher")
         workers = self.registry.list(group="worker")
         assert len(workers) == 1
+
+    def test_list_filters_disabled_agents_by_default(self):
+        active_id = self.registry.register("agent-1", "worker.processor")
+        disabled_id = self.registry.register(
+            "agent-2",
+            "worker.processor",
+            {"enabled": False},
+        )
+
+        agents = self.registry.list(group="worker")
+
+        assert [agent["id"] for agent in agents] == [active_id]
+        assert self.registry.list(group="worker", include_disabled=True) == [
+            self.registry.get(active_id),
+            self.registry.get(disabled_id),
+        ]
+
+    def test_cached_list_is_invalidated_when_agent_becomes_disabled(self):
+        agent_id = self.registry.register("agent-1", "worker.processor")
+        cached_agent_ids = [
+            agent["id"]
+            for agent in self.registry.list(group="worker")
+        ]
+        assert cached_agent_ids == [agent_id]
+
+        assert self.registry.update_status(agent_id, AgentStatus.PAUSED)
+
+        assert self.registry.list(group="worker") == []
+        audit_records = self.registry.audit_records()
+        assert any(
+            record["action"] == "cache_invalidated"
+            for record in audit_records
+        )
+        assert any(
+            record["action"] == "list_filtered"
+            for record in audit_records
+        )
+
+    def test_resolve_defers_disabled_agent_without_exposing_config(self):
+        self.registry.register("agent-1", "worker.processor", {
+            "disabled": True,
+            "token": "secret-token",
+        })
+
+        assert self.registry.resolve("worker.processor") is None
+        assert (
+            self.registry.resolve("worker.processor", include_disabled=True)
+            is not None
+        )
+        audit_record = self.registry.audit_records()[-1]
+        assert audit_record == {
+            "action": "resolve_deferred",
+            "reason": "disabled_agent_hidden",
+            "agent_type": "worker.processor",
+            "status": AgentStatus.PENDING.value,
+        }
+        assert "secret-token" not in str(audit_record)
 
     def test_update_status(self):
         agent_id = self.registry.register("test-agent", "worker.processor")
