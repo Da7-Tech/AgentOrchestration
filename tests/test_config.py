@@ -1,4 +1,3 @@
-import pytest
 from src.common.config import Config
 
 
@@ -31,6 +30,28 @@ class TestConfig:
         data = config.to_dict()
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
+
+    def test_env_overrides_coerce_integer_and_float(self, monkeypatch):
+        monkeypatch.setenv("AO_APP_PORT", "8080")
+        monkeypatch.setenv("AO_WORKER_TIMEOUT", "2.5")
+        monkeypatch.setenv("AO_RETRY_BACKOFF", "1e-3")
+
+        config = Config()
+
+        assert config.get("app.port") == 8080
+        assert isinstance(config.get("app.port"), int)
+        assert config.get("worker.timeout") == 2.5
+        assert isinstance(config.get("worker.timeout"), float)
+        assert config.get("retry.backoff") == 0.001
+
+    def test_env_overrides_keep_non_numeric_strings(self, monkeypatch):
+        monkeypatch.setenv("AO_APP_HOST", "localhost")
+        monkeypatch.setenv("AO_VERSION", "1.2.3")
+
+        config = Config()
+
+        assert config.get("app.host") == "localhost"
+        assert config.get("version") == "1.2.3"
 
 # 2019-02-01T18:58:35 update
 
