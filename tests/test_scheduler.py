@@ -1,5 +1,15 @@
 import pytest
-from src.orchestrator.scheduler import TaskScheduler
+
+from src.orchestrator.scheduler import (
+    PriorityQueue,
+    QueueCapacityError,
+    TaskScheduler,
+)
+
+
+class FailingPushQueue(PriorityQueue):
+    def push(self, item, priority=0):
+        raise RuntimeError("durable enqueue failed")
 
 
 class TestTaskScheduler:
@@ -35,6 +45,60 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_enqueue_releases_capacity_when_push_rolls_back(self):
+        scheduler = TaskScheduler(max_queue_size=1)
+        scheduler._queues["default"] = FailingPushQueue()
+        task = {"type": "rollback", "payload": {"secret": "not logged"}}
+
+        with pytest.raises(RuntimeError, match="durable enqueue failed"):
+            scheduler.enqueue(task)
+
+        assert "id" not in task
+        assert scheduler._capacity_reservations.get("default", 0) == 0
+        assert len(scheduler._queues["default"]) == 0
+        decision = scheduler.queue_capacity_decisions[-1]
+        assert decision["action"] == "rolled_back"
+        assert decision["reason"] == "enqueue_transaction_failed"
+        assert decision["queue"] == "default"
+        assert decision["error_type"] == "RuntimeError"
+        assert "payload" not in decision
+
+        scheduler._queues["default"] = PriorityQueue()
+        task_id = scheduler.enqueue({"type": "after-rollback"})
+        assert task_id is not None
+
+    def test_enqueue_rejects_when_queue_capacity_is_full(self):
+        scheduler = TaskScheduler(max_queue_size=1)
+        scheduler.enqueue({"type": "first"})
+
+        with pytest.raises(QueueCapacityError):
+            scheduler.enqueue({"type": "second"})
+
+        assert len(scheduler._queues["default"]) == 1
+        decision = scheduler.queue_capacity_decisions[-1]
+        assert decision == {
+            "action": "rejected",
+            "reason": "queue_capacity_exceeded",
+            "queue": "default",
+        }
+
+    def test_retry_enqueue_failure_preserves_in_flight_task(self):
+        scheduler = TaskScheduler(max_queue_size=2)
+        task_id = scheduler.enqueue({"type": "retry"})
+        import asyncio
+        task = asyncio.run(scheduler.dequeue())
+
+        scheduler.max_queue_size = 0
+        with pytest.raises(QueueCapacityError):
+            scheduler.fail(task_id)
+
+        assert scheduler._in_flight[task_id] is task
+        assert task["retries"] == 0
+        decision = scheduler.queue_capacity_decisions[-1]
+        assert decision["action"] == "preserved"
+        assert decision["reason"] == "retry_enqueue_failed"
+        assert decision["task_id"] == task_id
 
 # 2019-01-09T19:07:03 update
 

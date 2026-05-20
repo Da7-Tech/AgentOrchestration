@@ -1,10 +1,16 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
+import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
+
+
+class QueueCapacityError(RuntimeError):
+    """Raised when a queue cannot accept another task."""
 
 
 class PriorityQueue:
@@ -31,31 +37,75 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(
+        self,
+        max_queue_size: Optional[int] = None,
+        time_provider: Callable[[], float] = time.time,
+    ):
         self._queues: Dict[str, PriorityQueue] = {}
         self._scheduled: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+        self.max_queue_size = max_queue_size
+        self._time_provider = time_provider
+        self._capacity_reservations: Dict[str, int] = {}
+        self.queue_capacity_decisions = []
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
-        task["id"] = task_id
-        task["enqueued_at"] = time.time()
-        task["retries"] = 0
+        enqueued_task = dict(task)
+        enqueued_task["id"] = task_id
+        enqueued_task["enqueued_at"] = self._time_provider()
+        enqueued_task.setdefault("retries", 0)
+        enqueued_task["priority"] = priority
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
+
+        reserved = False
+        try:
+            reserved = self._reserve_capacity(queue)
+            self._queues[queue].push(enqueued_task, priority)
+        except Exception as exc:
+            if reserved:
+                self._record_capacity_decision(
+                    "rolled_back",
+                    "enqueue_transaction_failed",
+                    queue,
+                    task_id=task_id,
+                    error=exc,
+                )
+            raise
+        finally:
+            if reserved:
+                self._release_capacity(queue)
+
+        task.update(enqueued_task)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        self._scheduled[task_id] = self._time_provider() + delay
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
-        now = time.time()
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
+        now = self._time_provider()
         expired = [tid for tid, t in self._scheduled.items() if t <= now]
         for tid in expired:
             task = self._scheduled.pop(tid)
@@ -73,13 +123,81 @@ class TaskScheduler:
         return self._in_flight.pop(task_id, None) is not None
 
     def fail(self, task_id: str, queue: str = "default") -> bool:
-        task = self._in_flight.pop(task_id, None)
+        task = self._in_flight.get(task_id)
         if task:
-            task["retries"] += 1
-            if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+            next_task = dict(task)
+            next_task["retries"] = task["retries"] + 1
+            if next_task["retries"] < self._max_retries:
+                try:
+                    self.enqueue(
+                        next_task,
+                        queue,
+                        priority=task.get("priority", 0),
+                    )
+                except Exception as exc:
+                    self._record_capacity_decision(
+                        "preserved",
+                        "retry_enqueue_failed",
+                        queue,
+                        task_id=task_id,
+                        error=exc,
+                    )
+                    raise
+                self._in_flight.pop(task_id, None)
                 return True
+            self._in_flight.pop(task_id, None)
         return False
+
+    def _reserve_capacity(self, queue: str) -> bool:
+        if self.max_queue_size is None:
+            return False
+
+        queued = len(self._queues.get(queue, []))
+        reserved = self._capacity_reservations.get(queue, 0)
+        if queued + reserved >= self.max_queue_size:
+            self._record_capacity_decision(
+                "rejected",
+                "queue_capacity_exceeded",
+                queue,
+            )
+            raise QueueCapacityError(
+                f"queue {queue} is at capacity {self.max_queue_size}"
+            )
+
+        self._capacity_reservations[queue] = reserved + 1
+        return True
+
+    def _release_capacity(self, queue: str) -> None:
+        reserved = self._capacity_reservations.get(queue, 0)
+        if reserved <= 1:
+            self._capacity_reservations.pop(queue, None)
+            return
+        self._capacity_reservations[queue] = reserved - 1
+
+    def _record_capacity_decision(
+        self,
+        action: str,
+        reason: str,
+        queue: str,
+        task_id: Optional[str] = None,
+        error: Optional[BaseException] = None,
+    ) -> None:
+        record = {
+            "action": action,
+            "reason": reason,
+            "queue": queue,
+        }
+        if task_id is not None:
+            record["task_id"] = task_id
+        if error is not None:
+            record["error_type"] = type(error).__name__
+        self.queue_capacity_decisions.append(record)
+        logger.warning(
+            "queue capacity decision action=%s reason=%s queue=%s",
+            action,
+            reason,
+            queue,
+        )
 
 # 2019-04-25T08:37:12 update
 
