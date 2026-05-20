@@ -2,7 +2,29 @@
 
 import functools
 import asyncio
-from typing import Any, Callable, Dict, Optional
+import re
+from typing import Callable, Optional
+
+
+_SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\."
+    r"(0|[1-9]\d*)\."
+    r"(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def _validate_agent_version(version: str) -> str:
+    if not isinstance(version, str):
+        raise ValueError(
+            "Agent version must be a string in MAJOR.MINOR.PATCH format"
+        )
+    if not _SEMVER_RE.fullmatch(version):
+        raise ValueError(
+            "Agent version must use MAJOR.MINOR.PATCH semantic version format"
+        )
+    return version
 
 
 def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
@@ -23,7 +45,9 @@ def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
                 )
                 return result
             except asyncio.TimeoutError:
-                raise TimeoutError(f"Task {name or func.__name__} timed out after {timeout}s")
+                raise TimeoutError(
+                    f"Task {name or func.__name__} timed out after {timeout}s"
+                )
 
         return wrapper
     return decorator
@@ -31,10 +55,12 @@ def task(name: Optional[str] = None, retries: int = 0, timeout: int = 300):
 
 def agent(name: str, version: str = "1.0.0", description: str = ""):
     """Decorator for marking a class as an agent definition."""
+    validated_version = _validate_agent_version(version)
+
     def decorator(cls: type) -> type:
         cls.__agent_config__ = {
             "name": name,
-            "version": version,
+            "version": validated_version,
             "description": description,
         }
         return cls
