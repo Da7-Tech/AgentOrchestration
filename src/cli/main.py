@@ -3,29 +3,82 @@
 import argparse
 import sys
 
-from src.common.config import Config
 from src.common.logging import configure_logging
 
 
-def cli():
-    parser = argparse.ArgumentParser(description="Agent Orchestrator CLI")
+OUTPUT_MODES = ("json", "yaml", "table", "text")
+
+
+def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", "-c", help="Path to config file")
-    parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
+    parser.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="Enable verbose output",
+    )
+    parser.add_argument(
+        "--output",
+        "-o",
+        choices=OUTPUT_MODES,
+        default="text",
+        help="Output format",
+    )
 
-    subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
-    init_parser = subparsers.add_parser("init", help="Initialize a new project")
+def cli():
+    common_parser = argparse.ArgumentParser(add_help=False)
+    _add_common_arguments(common_parser)
+
+    parser = argparse.ArgumentParser(
+        description="Agent Orchestrator CLI",
+        parents=[common_parser],
+    )
+
+    subparsers = parser.add_subparsers(
+        dest="command",
+        help="Available commands",
+    )
+
+    init_parser = subparsers.add_parser(
+        "init",
+        parents=[common_parser],
+        help="Initialize a new project",
+    )
     init_parser.add_argument("name", help="Project name")
 
-    deploy_parser = subparsers.add_parser("deploy", help="Deploy an agent")
+    deploy_parser = subparsers.add_parser(
+        "deploy",
+        parents=[common_parser],
+        help="Deploy an agent",
+    )
     deploy_parser.add_argument("manifest", help="Path to agent manifest file")
 
-    status_parser = subparsers.add_parser("status", help="Show agent status")
-    status_parser.add_argument("--watch", "-w", action="store_true", help="Watch mode")
+    status_parser = subparsers.add_parser(
+        "status",
+        parents=[common_parser],
+        help="Show agent status",
+    )
+    status_parser.add_argument(
+        "--watch",
+        "-w",
+        action="store_true",
+        help="Watch mode",
+    )
 
-    logs_parser = subparsers.add_parser("logs", help="View agent logs")
+    logs_parser = subparsers.add_parser(
+        "logs",
+        parents=[common_parser],
+        help="View agent logs",
+    )
     logs_parser.add_argument("agent_id", help="Agent ID")
-    logs_parser.add_argument("--tail", "-t", type=int, default=50, help="Number of lines")
+    logs_parser.add_argument(
+        "--tail",
+        "-t",
+        type=int,
+        default=50,
+        help="Number of lines",
+    )
 
     args = parser.parse_args()
 
