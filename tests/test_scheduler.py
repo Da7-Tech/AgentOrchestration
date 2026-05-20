@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,56 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_extend_visibility_persists_deadline_revision(self):
+        self.scheduler.enqueue({"type": "long-running"})
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue())
+        initial_deadline = task["visibility_deadline"]
+
+        assert self.scheduler.extend_visibility(
+            task["id"],
+            extension=45,
+            owner="worker-a",
+            idempotency_key="heartbeat-1",
+        )
+
+        assert task["visibility_deadline"] >= initial_deadline + 45
+        assert task["visibility_revision"] == 1
+        assert task["visibility_extensions"]["heartbeat-1"]["revision"] == 1
+        assert self.scheduler.visibility_audit[-1]["decision"] == "extend"
+
+    def test_extend_visibility_is_idempotent_for_repeated_key(self):
+        self.scheduler.enqueue({"type": "long-running"})
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue())
+
+        assert self.scheduler.extend_visibility(
+            task["id"],
+            extension=45,
+            owner="worker-a",
+            idempotency_key="heartbeat-1",
+        )
+        deadline = task["visibility_deadline"]
+
+        assert self.scheduler.extend_visibility(
+            task["id"],
+            extension=45,
+            owner="worker-a",
+            idempotency_key="heartbeat-1",
+        )
+
+        assert task["visibility_deadline"] == deadline
+        assert task["visibility_revision"] == 1
+        assert self.scheduler.visibility_audit[-1]["decision"] == "idempotent"
+
+    def test_extend_visibility_rejects_missing_task(self):
+        assert not self.scheduler.extend_visibility(
+            "missing-task",
+            extension=45,
+            owner="worker-a",
+        )
+        assert self.scheduler.visibility_audit[-1]["decision"] == "reject"
 
 # 2019-01-09T19:07:03 update
 
