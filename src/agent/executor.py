@@ -11,28 +11,58 @@ class AgentExecutor:
         self.max_concurrent = max_concurrent
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._active_tasks: Dict[str, asyncio.Task] = {}
+        self._execution_context: Dict[str, Dict[str, Any]] = {}
         self._results: Dict[str, Any] = {}
 
-    async def execute(self, agent_id: str, task: Dict[str, Any], handler: Callable) -> str:
+    async def execute(
+        self,
+        agent_id: str,
+        task: Dict[str, Any],
+        handler: Callable,
+    ) -> str:
         execution_id = str(uuid4())
         async with self._semaphore:
+            started_at = time.time()
+            self._execution_context[execution_id] = {
+                "agent_id": agent_id,
+                "task_id": task.get("id"),
+                "started_at": started_at,
+            }
             task_obj = asyncio.create_task(
-                self._run_execution(execution_id, agent_id, task, handler)
+                self._run_execution(
+                    execution_id,
+                    agent_id,
+                    task,
+                    handler,
+                    started_at,
+                )
             )
             self._active_tasks[execution_id] = task_obj
             try:
                 result = await task_obj
                 self._results[execution_id] = result
+            except asyncio.CancelledError:
+                self._results.setdefault(
+                    execution_id,
+                    self._cancelled_result(execution_id),
+                )
             except Exception as e:
                 self._results[execution_id] = {"error": str(e)}
             finally:
                 self._active_tasks.pop(execution_id, None)
+                self._execution_context.pop(execution_id, None)
         return execution_id
 
-    async def _run_execution(self, exec_id: str, agent_id: str, task: Dict, handler: Callable) -> Any:
-        start = time.time()
+    async def _run_execution(
+        self,
+        exec_id: str,
+        agent_id: str,
+        task: Dict,
+        handler: Callable,
+        started_at: float,
+    ) -> Any:
         result = await handler(agent_id, task)
-        duration = time.time() - start
+        duration = time.time() - started_at
         return {
             "execution_id": exec_id,
             "agent_id": agent_id,
@@ -48,15 +78,40 @@ class AgentExecutor:
     def cancel(self, execution_id: str) -> bool:
         task = self._active_tasks.get(execution_id)
         if task and not task.done():
+            self._results.setdefault(
+                execution_id,
+                self._cancelled_result(execution_id),
+            )
             task.cancel()
             return True
         return False
 
     async def shutdown(self) -> None:
-        for task in self._active_tasks.values():
+        for execution_id, task in self._active_tasks.items():
+            self._results.setdefault(
+                execution_id,
+                self._cancelled_result(execution_id),
+            )
             task.cancel()
         if self._active_tasks:
-            await asyncio.gather(*self._active_tasks.values(), return_exceptions=True)
+            await asyncio.gather(
+                *self._active_tasks.values(),
+                return_exceptions=True,
+            )
+
+    def _cancelled_result(self, execution_id: str) -> Dict[str, Any]:
+        context = self._execution_context.get(execution_id, {})
+        timestamp = time.time()
+        started_at = context.get("started_at", timestamp)
+        return {
+            "execution_id": execution_id,
+            "agent_id": context.get("agent_id"),
+            "task_id": context.get("task_id"),
+            "status": "cancelled",
+            "error": "Execution cancelled",
+            "duration": timestamp - started_at,
+            "timestamp": timestamp,
+        }
 
 # 2019-01-31T14:19:34 update
 
