@@ -19,18 +19,37 @@ class RuntimeState(Enum):
 
 
 class AgentRuntime:
+    RESERVED_CHILD_ENV = {"AO_AGENT_ID", "AO_AGENT_MODE"}
+
     def __init__(self):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
 
-    def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
-        if agent_id in self._processes and self._processes[agent_id].poll() is None:
+    def start(
+        self,
+        agent_id: str,
+        command: list,
+        env: Optional[Dict] = None,
+    ) -> bool:
+        if (
+            agent_id in self._processes
+            and self._processes[agent_id].poll() is None
+        ):
             logger.warning(f"Agent {agent_id} is already running")
             return False
 
         self._states[agent_id] = RuntimeState.STARTING
         process_env = os.environ.copy()
         if env:
+            reserved = self._reserved_env_overrides(env)
+            if reserved:
+                self._states[agent_id] = RuntimeState.CRASHED
+                logger.error(
+                    "Rejected reserved child env overrides for agent %s: %s",
+                    agent_id,
+                    ", ".join(sorted(reserved)),
+                )
+                return False
             process_env.update(env)
         process_env["AO_AGENT_ID"] = agent_id
 
@@ -76,6 +95,15 @@ class AgentRuntime:
     def is_running(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
         return proc is not None and proc.poll() is None
+
+    @classmethod
+    def _reserved_env_overrides(cls, env: Dict) -> set:
+        reserved = {key.upper() for key in cls.RESERVED_CHILD_ENV}
+        return {
+            str(key)
+            for key in env
+            if str(key).upper() in reserved
+        }
 
 # 2019-01-11T10:56:26 update
 
