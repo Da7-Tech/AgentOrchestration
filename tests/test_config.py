@@ -1,5 +1,6 @@
 import pytest
 from src.common.config import Config
+from src.common.errors import ConfigurationError
 
 
 class TestConfig:
@@ -31,6 +32,27 @@ class TestConfig:
         data = config.to_dict()
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
+
+    def test_env_scalar_cannot_replace_branch(
+        self, tmp_path, monkeypatch
+    ):
+        config_file = tmp_path / "config.json"
+        config_file.write_text('{"app": {"name": "api", "port": 8080}}')
+        monkeypatch.setenv("AO_APP", "production")
+
+        with pytest.raises(ConfigurationError) as exc_info:
+            Config(str(config_file))
+
+        assert "cannot replace config branch 'app'" in str(exc_info.value)
+
+    def test_nested_set_cannot_write_through_scalar_branch(self):
+        config = Config()
+        config.set("app", "production")
+
+        with pytest.raises(ConfigurationError) as exc_info:
+            config.set("app.name", "api")
+
+        assert "cannot set nested key 'app.name'" in str(exc_info.value)
 
 # 2019-02-01T18:58:35 update
 

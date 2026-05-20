@@ -4,6 +4,8 @@ import os
 import json
 from typing import Any, Dict, Optional
 
+from src.common.errors import ConfigurationError
+
 
 class Config:
     def __init__(self, config_path: Optional[str] = None):
@@ -29,8 +31,18 @@ class Config:
         for part in parts[:-1]:
             if part not in current:
                 current[part] = {}
+            elif not isinstance(current[part], dict):
+                raise ConfigurationError(
+                    f"cannot set nested key '{key}' through scalar "
+                    f"branch '{part}'"
+                )
             current = current[part]
-        current[parts[-1]] = value
+        leaf = parts[-1]
+        if isinstance(current.get(leaf), dict) and not isinstance(value, dict):
+            raise ConfigurationError(
+                f"cannot replace config branch '{key}' with scalar value"
+            )
+        current[leaf] = value
 
     def get(self, key: str, default: Any = None) -> Any:
         parts = key.split(".")
