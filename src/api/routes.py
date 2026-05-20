@@ -1,22 +1,38 @@
 """API route definitions."""
 
-from fastapi import APIRouter, HTTPException, Depends
-from typing import List, Dict, Optional
+from fastapi import APIRouter, Header, HTTPException
+from typing import Dict, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.api.approvals import (
+    ApprovalAccessError,
+    ApprovalConflictError,
+    ApprovalNotFoundError,
+    ApprovalService,
+    ApprovalStore,
+)
 
 router = APIRouter()
 registry = AgentRegistry()
+approval_store = ApprovalStore()
+approval_service = ApprovalService(approval_store)
 
 
 @router.get("/agents")
-async def list_agents(status: Optional[str] = None, group: Optional[str] = None):
+async def list_agents(
+    status: Optional[str] = None,
+    group: Optional[str] = None,
+):
     status_filter = AgentStatus(status) if status else None
     return {"agents": registry.list(status=status_filter, group=group)}
 
 
 @router.post("/agents")
-async def register_agent(name: str, agent_type: str, config: Optional[Dict] = None):
+async def register_agent(
+    name: str,
+    agent_type: str,
+    config: Optional[Dict] = None,
+):
     agent_id = registry.register(name, agent_type, config)
     return {"agent_id": agent_id, "status": "registered"}
 
@@ -53,6 +69,39 @@ async def stop_agent(agent_id: str):
 @router.get("/agents/count")
 async def agent_count():
     return {"count": registry.count()}
+
+
+@router.post("/runs/{run_id}/steps/{step_id}/approve")
+async def approve_human_step(
+    run_id: str,
+    step_id: str,
+    workspace_id: str = Header(..., alias="X-Workspace-Id"),
+    workspace_role: str = Header(..., alias="X-Workspace-Role"),
+    actor: str = Header("operator", alias="X-Actor-Id"),
+):
+    try:
+        step = approval_service.approve(
+            run_id=run_id,
+            step_id=step_id,
+            workspace_id=workspace_id,
+            role=workspace_role,
+            actor=actor,
+        )
+    except ApprovalAccessError as exc:
+        detail = str(exc)
+        status_code = 403 if "role" in detail else 400
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+    except ApprovalNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ApprovalConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return {
+        "run_id": run_id,
+        "step_id": step.step_id,
+        "state": step.state,
+        "approved_by": step.approved_by,
+    }
 
 # 2019-03-18T11:10:18 update
 
