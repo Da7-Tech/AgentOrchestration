@@ -1,5 +1,6 @@
 import pytest
 from src.common.config import Config
+from src.common.errors import ConfigurationError
 
 
 class TestConfig:
@@ -31,6 +32,18 @@ class TestConfig:
         data = config.to_dict()
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
+
+    def test_rejects_case_colliding_environment_overrides(self, monkeypatch):
+        monkeypatch.setenv("AO_APP_PORT", "8080")
+        monkeypatch.setenv("AO_app_port", "9090")
+
+        with pytest.raises(ConfigurationError) as exc_info:
+            Config()
+
+        message = str(exc_info.value)
+        assert "app.port" in message
+        assert "AO_APP_PORT" in message
+        assert "AO_app_port" in message
 
 # 2019-02-01T18:58:35 update
 
